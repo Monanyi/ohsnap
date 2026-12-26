@@ -6,6 +6,7 @@
 #include "pin/PinWindow.h"
 
 #include <QCoreApplication>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLocale>
@@ -31,17 +32,19 @@ const QColor kAccent("#5187ff");
 // key input, the earliest sign that scrolling starts) or its content moves, and seldom
 // otherwise, so a capture left open costs little.
 constexpr int kTickMs = 16;
+constexpr int kIdleTickMs = 40;
 constexpr int kPollActiveMs = 32;
-constexpr int kPollIdleMs = 200;
-constexpr int kActiveHoldMs = 1000;
+constexpr int kPollIdleMs = 500;
+constexpr int kActiveHoldMs = 700;
 // A grab costs about 4 ms plus 9 ms per million pixels (a whole 2560x1440 screen:
 // 28 ms), nearly all of it Windows copying the screen. So for large regions the
 // intervals stretch: grabbing takes at most a third of the time while the content
-// scrolls and a twentieth while it does not. The stitcher compares each frame with
+// scrolls. At rest, check for user input independently of the expensive screen
+// reads, with a fallback poll at least once a second. The stitcher compares each frame with
 // the last one stitched, so a longer interval loses nothing unless the content
 // scrolls by nearly a whole region in between.
 constexpr int kActiveCostFactor = 3;
-constexpr int kIdleCostFactor = 20;
+constexpr int kIdleCostFactor = 40;
 // Right after a big step, or when a frame could not be placed, the content is likely
 // still moving fast (a fling on a touchpad, a fast spin of the wheel): grab back to
 // back for a moment, so consecutive frames still overlap.
@@ -84,6 +87,14 @@ ScrollCapture::ScrollCapture(QScreen *screen, const QRect &nativeRect, const QRe
     m_lostNotice.setSingleShot(true);
     connect(&m_queue, &StitchQueue::updated, this, &ScrollCapture::applyUpdate);
     connect(&m_queue, &StitchQueue::exported, this, &ScrollCapture::finishExport);
+    if (screen) {
+        connect(screen, &QScreen::geometryChanged, this, &ScrollCapture::stopForScreenChange);
+        connect(screen, &QScreen::logicalDotsPerInchChanged, this, &ScrollCapture::stopForScreenChange);
+        connect(qGuiApp, &QGuiApplication::screenRemoved, this, [this](QScreen *removed) {
+            if (!m_screen || removed == m_screen)
+                stopForScreenChange();
+        });
+    }
     m_lostNotice.setInterval(600);
     connect(&m_lostNotice, &QTimer::timeout, this, [this] {
         if (m_lost && !m_finishing && !m_paused && !m_grabFailed)
@@ -92,6 +103,22 @@ ScrollCapture::ScrollCapture(QScreen *screen, const QRect &nativeRect, const QRe
 }
 
 ScrollCapture::~ScrollCapture() = default;
+
+void ScrollCapture::stopForScreenChange()
+{
+    if (!m_panel || m_full)
+        return;
+    // The native coordinates may now refer to an entirely different window.
+    // Keep the existing capture available for export and stop screen reads.
+    m_tickTimer.stop();
+    m_lostNotice.stop();
+    flushFrames();
+    m_full = true;
+    m_pause->setEnabled(false);
+    if (m_frame)
+        m_frame->hide();
+    showStatus(tr("显示器已变化，采集已停止。可以导出已截取的部分。"), true);
+}
 
 void ScrollCapture::start()
 {
@@ -288,7 +315,7 @@ QImage ScrollCapture::grab()
 {
     QElapsedTimer timing;
     timing.start();
-    QImage frame = m_grabber.grab();
+    QImage frame = m_grabber.grab(m_samples ? m_candidate : m_lastPushed);
     const qreal ms = timing.nsecsElapsed() / 1e6;
     m_grabMs = m_grabMs > 0 ? 0.8 * m_grabMs + 0.2 * ms : ms;     // smoothed
     return frame;
@@ -304,14 +331,18 @@ void ScrollCapture::tick()
     input.cbSize = sizeof(input);
     const bool recentInput = GetLastInputInfo(&input) && GetTickCount() - input.dwTime <= DWORD(kActiveHoldMs);
     const bool active = recentInput || m_sinceMovement.elapsed() <= kActiveHoldMs;
-    const bool fast = m_sinceBigStep.isValid() && m_sinceBigStep.elapsed() <= kFastHoldMs;
+    const bool fast = active && (!m_lost || recentInput) && m_sinceBigStep.isValid()
+                      && m_sinceBigStep.elapsed() <= kFastHoldMs;
+    const bool idle = !fast && !m_samples && (!active || (m_lost && !recentInput));
+    const int tickMs = idle ? kIdleTickMs : kTickMs;
+    if (m_tickTimer.interval() != tickMs)
+        m_tickTimer.setInterval(tickMs);
     // Animations on an unrelated page must not trigger an expensive whole-
     // image search at the active frame rate indefinitely after a jump.
     const int interval = fast ? qMax(kPollFastMs, qRound(m_grabMs * kFastCostFactor))
                          : m_samples ? kSettlePollMs
-                         : active && (!m_lost || recentInput)
-                             ? qMax(kPollActiveMs, qRound(m_grabMs * kActiveCostFactor))
-                             : qMax(kPollIdleMs, qRound(m_grabMs * kIdleCostFactor));
+                         : idle ? qBound(kPollIdleMs, qRound(m_grabMs * kIdleCostFactor), 1000)
+                                : qMax(kPollActiveMs, qRound(m_grabMs * kActiveCostFactor));
     if (interval != m_interval) {
         qCDebug(lcScroll, "polling every %d ms (a grab takes %.1f ms)", interval, m_grabMs);
         m_interval = interval;
@@ -320,6 +351,10 @@ void ScrollCapture::tick()
         return;
     m_sinceGrab.restart();
     poll();
+    // A ticking clock or playing video must not start a burst of expensive
+    // screen reads every idle poll. Actual movement switches back to fast polling.
+    if (idle && !m_lastPushed.isNull())
+        flushFrames();
 }
 
 void ScrollCapture::poll()
@@ -341,9 +376,12 @@ void ScrollCapture::acceptFrame(const QImage &frame)
         m_grabFailed = false;
         showStatus(tr("屏幕已恢复，可继续滚动。"));
     }
-    // Returning to the last committed view before a repaint settles discards
-    // the transient frame. A white flash must never replace a valid page.
+    // Discard a transient repaint only when the submitted view was placed.
+    // After a gap, a brief reverse scroll can be the only overlapping view
+    // before the user returns to the exact same (still unplaced) pixels.
     if (frame == m_lastPushed) {
+        if (m_samples && (m_lost || !m_queue.idle()))
+            submit(m_lastPushed, m_candidate);
         m_candidate = m_bridge = {};
         m_samples = 0;
         return;
@@ -370,7 +408,7 @@ void ScrollCapture::acceptFrame(const QImage &frame)
     }
     m_candidate = frame;
     ++m_samples;
-    if (m_samples >= kMaxSamples || m_burst.elapsed() >= kBurstMs
+    if (m_lastPushed.isNull() || m_samples >= kMaxSamples || m_burst.elapsed() >= kBurstMs
         || (m_sinceBigStep.isValid() && m_sinceBigStep.elapsed() < kFastHoldMs && m_samples >= 3))
         flushFrames();
 }
@@ -387,7 +425,8 @@ void ScrollCapture::submit(const QImage &frame, const QImage &bridge)
 {
     m_lastPushed = frame;
     const QSize pixels = (m_preview->size() - QSize(2, 2)) * m_preview->devicePixelRatioF();
-    static const bool diagnostics = QCoreApplication::arguments().contains(QStringLiteral("--log"));
+    static const bool diagnostics = QCoreApplication::arguments().contains(QStringLiteral("--log"))
+                                    || lcScroll().isDebugEnabled();
     m_queue.submit({frame, bridge, pixels, diagnostics});
 }
 
@@ -400,7 +439,7 @@ void ScrollCapture::applyUpdate(const StitchQueue::Update &update)
     qCDebug(lcScroll, "push: %s in %lld ms, image height %d, position %d", ScrollStitcher::outcomeName(outcome),
             update.elapsed, update.height, update.position);
     if (first) {
-        m_pause->setEnabled(!m_finishing);
+        m_pause->setEnabled(!m_full && !m_finishing);
         for (auto *button : std::as_const(m_actions))
             button->setEnabled(!m_finishing);
     }
@@ -426,7 +465,7 @@ void ScrollCapture::applyUpdate(const StitchQueue::Update &update)
         showStatus(!update.height ? tr("选区过大，请取消后缩小选区。") : tr("已达长图上限，请保存或复制。"), true);
         return;
     }
-    if (m_paused || m_finishing)
+    if (m_paused || m_finishing || m_full)
         return;
     switch (outcome) {
     case Outcome::Started:
@@ -516,6 +555,7 @@ void ScrollCapture::finishWith(Finish how)
 {
     if (m_finishing && how != Finish::Cancel)
         return;
+    m_gapKnown = (m_lost && !m_lostNotice.isActive()) || m_grabFailed;
     m_finishing = true;
     m_finish = how;
     m_tickTimer.stop();
@@ -540,40 +580,47 @@ void ScrollCapture::finishExport(const QImage &image)
 {
     const Finish how = m_finish;
     if (image.isNull()) {
-        m_finishing = false;
-        m_pause->setEnabled(!m_full);
-        for (auto *button : std::as_const(m_actions))
-            button->setEnabled(true);
-        setEscapeEnabled(true);
-        showStatus(tr("无法生成长图，请释放内存后重试。"), true);
-        if (!m_paused && !m_full && !m_resuming)
-            m_tickTimer.start();
+        resumeCapture(tr("无法生成长图，请释放内存后重试。"), true);
         return;
     }
-
+    // A gap can be discovered while draining the very last frame, before
+    // the user saw the warning. Do not silently export a truncated capture.
+    if (!m_gapKnown && (m_lost || m_grabFailed)) {
+        resumeCapture(tr("最后一段未接上。请回滚重试，或再点一次导出已拼部分。"), true);
+        return;
+    }
     if (how == Finish::Save) {
         saveOrResume(image);
         return;
     }
+    if (how == Finish::Copy && !ImageActions::copyToClipboard(image)) {
+        resumeCapture(tr("剪贴板写入失败。长图已保留，请重试或保存到文件。"), true);
+        return;
+    }
     closeWindows();
-    switch (how) {
-    case Finish::Copy:
-        ImageActions::copyToClipboard(image);
-        break;
-    case Finish::Pin: {
+    if (how == Finish::Pin) {
         // Starts on the region's top-left corner, or where its kept columns begin if
         // a band at the left was left out; PinWindow shrinks it to fit the screen.
         const int left = m_latest.left;
         const qreal ratio = m_screen ? m_screen->devicePixelRatio() : 1.0;
         auto *pin = new PinWindow(image);
         pin->showAt(m_logicalRect.adjusted(qRound(left / ratio), 0, 0, 0), m_nativeRect.topLeft() + QPoint(left, 0));
-        break;
-    }
-    case Finish::Save:
-    case Finish::Cancel:
-        break;
     }
     emit finished();
+}
+
+void ScrollCapture::resumeCapture(const QString &message, bool warning)
+{
+    m_finishing = false;
+    setEscapeEnabled(true);
+    m_pause->setEnabled(!m_full);
+    for (auto *button : std::as_const(m_actions))
+        button->setEnabled(true);
+    showStatus(message, warning);
+    if (!m_paused && !m_full && !m_resuming) {
+        m_sinceGrab.restart();
+        m_tickTimer.start();
+    }
 }
 
 void ScrollCapture::saveOrResume(const QImage &image)
@@ -585,13 +632,8 @@ void ScrollCapture::saveOrResume(const QImage &image)
         emit finished();
         return;
     }
-    m_finishing = false;
-    setEscapeEnabled(true);
-    m_pause->setEnabled(!m_full);
-    for (auto *button : std::as_const(m_actions))
-        button->setEnabled(true);
-    showStatus(m_paused ? tr("没有保存，长图仍处于暂停状态。") : tr("没有保存，长图已保留。"));
     m_resuming = true;
+    resumeCapture(m_paused ? tr("没有保存，长图仍处于暂停状态。") : tr("没有保存，长图已保留。"), false);
     // Grab again only once the closing dialog has left the screen.
     QTimer::singleShot(kResumeMs, this, [this] {
         m_resuming = false;

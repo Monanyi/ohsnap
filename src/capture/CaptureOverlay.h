@@ -16,7 +16,7 @@ class CaptureOverlay : public QWidget
     Q_OBJECT
 
 public:
-    CaptureOverlay(QScreen *screen, const QImage &shot, QWidget *parent = nullptr);
+    CaptureOverlay(QScreen *screen, QImage shot, QWidget *parent = nullptr);
 
     void clearSelection();
 
@@ -73,6 +73,7 @@ private:
     void requestSave();
     void requestPin();
     void requestScroll();
+    QImage selectedImage() const;
     QRect nativeSelection() const;
     QRect logicalSelection() const;
 
@@ -92,6 +93,7 @@ private:
     QPointF m_cursor;       // logical
     bool m_cursorInside = false;
     QRegion m_lastDecoration;
+    QRect m_lastSelectionArea;
 
     QWidget *m_toolbar = nullptr;
 };

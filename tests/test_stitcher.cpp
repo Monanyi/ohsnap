@@ -1,3 +1,4 @@
+#include "CommentFeed.h"
 #include "scroll/ScreenGrabber.h"
 #include "scroll/ScrollStitcher.h"
 #include "scroll/Stitcher.h"
@@ -145,6 +146,7 @@ private slots:
 
     void bothWaysDownwardAsBefore();
     void bothWaysUpwardFromTheBottom();
+    void wrappedPreviewUsesOriginalPixels();
     void bothWaysFromTheMiddle();
     void bothWaysInsideFarFromTheEnds();
     void bothWaysKeepsHeaderAndFooter();
@@ -167,6 +169,13 @@ private slots:
     void repeatedRowsNeedDistinctEvidence();
     void commentFeed_data();
     void commentFeed();
+    void scrollingPastVideo_data();
+    void scrollingPastVideo();
+    void videoWithIntermediateFrame();
+    void fixedBrowserBarAroundVideo();
+    void movingSceneWithSparseEdges();
+    void cameraPanInsideComments();
+    void unrelatedPlayingVideos();
     void unrelatedThreadsDoNotMatch();
     void tinyStepsKeepStickyTitleOnce();
     void changingTextRendering();
@@ -415,6 +424,24 @@ void TestStitcher::bothWaysUpwardFromTheBottom()
     bool atTop = false;
     QCOMPARE(stitcher.newestEnd(50, &atTop), page.copy(0, 400, kWidth, 50));
     QVERIFY(atTop);
+}
+
+void TestStitcher::wrappedPreviewUsesOriginalPixels()
+{
+    const QImage page = makePage(2000);
+    ScrollStitcher capture;
+    QCOMPARE(capture.push(frameAt(page, 800)), Both::Started);
+    QCOMPARE(capture.push(frameAt(page, 680)), Both::GrewUp);
+    const QImage source = page.copy(0, 680, kWidth, 420);
+    const auto scaled = capture.preview(0, 420, QSize(200, 210));
+    const auto original = capture.preview(0, 420, source.size());
+    QCOMPARE(capture.push(frameAt(page, 580)), Both::GrewUp);
+    QCOMPARE(capture.push(frameAt(page, 815)), Both::GrewDown);
+    QCOMPARE(original, source);
+    QCOMPARE(scaled, source.scaled(200, 210, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    QCOMPARE(capture.preview(40, 240, QSize(200, 200)),
+             capture.slice(40, 240).scaled(200, 200, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    QVERIFY(capture.preview(20, 0, QSize(100, 100)).isNull());
 }
 
 void TestStitcher::bothWaysFromTheMiddle()
@@ -788,40 +815,10 @@ void TestStitcher::slightColorChangesStillScroll()
 
 namespace {
 
-constexpr int kFeedWidth = 620;
-constexpr int kFeedHeight = 570;
-
-// Similar-looking comments, each with an avatar, text, a changing counter
-// and a common footer. No real screenshots are needed to reproduce hover.
-QImage commentPage(int seed, bool dark)
-{
-    QImage page(kFeedWidth, 6000, QImage::Format_RGB32);
-    page.fill(dark ? QColor("#101216") : QColor("#ffffff"));
-    QRandomGenerator random(seed);
-    QPainter p(&page);
-    QFont font(QStringLiteral("Segoe UI"));
-    font.setPixelSize(17);
-    p.setFont(font);
-    p.setRenderHint(QPainter::Antialiasing);
-    for (int y = 0; y < page.height(); y += 136) {
-        p.setPen(Qt::NoPen);
-        p.setBrush(QColor::fromHsv(random.bounded(360), 160, 190));
-        p.drawEllipse(16, y + 12, 42, 42);
-        p.setPen(dark ? QColor("#ebedf0") : QColor("#171920"));
-        p.drawText(73, y + 26, QStringLiteral("User %1    @author   ·   2h").arg(random.generate()));
-        for (int line : {55, 81}) {
-            QString text;
-            for (int word = 0; word < 7; ++word)
-                text += QString::number(random.bounded(999999)) + QLatin1Char(' ');
-            p.drawText(73, y + line, text);
-        }
-        p.setPen(QColor("#7a8491"));
-        p.drawText(73, y + 113, QStringLiteral("Reply                 Share                 Like                 Views"));
-        p.fillRect(0, y + 135, page.width(), 1, QColor("#858993"));
-    }
-    p.end();
-    return page;
-}
+using CommentFeed::commentPage;
+using CommentFeed::kFeedHeight;
+using CommentFeed::kFeedWidth;
+using CommentFeed::videoFrame;
 
 QImage commentFrame(const QImage &page, int offset, int phase, bool dark)
 {
@@ -894,6 +891,169 @@ void TestStitcher::commentFeed()
         const int gray = qGray(image.pixel(8, y));
         QCOMPARE(gray > 100 && gray < 165, (390 + y) % 136 == 135);
     }
+}
+
+void TestStitcher::scrollingPastVideo_data()
+{
+    QTest::addColumn<bool>("dark");
+    QTest::addColumn<int>("step");
+    QTest::newRow("light-pixel") << false << 1;
+    QTest::newRow("dark-small") << true << 12;
+    QTest::newRow("light-wheel") << false << 85;
+    QTest::newRow("dark-wheel") << true << 96;
+    QTest::newRow("stationary") << true << 0;
+}
+
+void TestStitcher::scrollingPastVideo()
+{
+    QFETCH(bool, dark);
+    QFETCH(int, step);
+    const QImage page = commentPage(123, dark);
+    ScrollStitcher stitcher;
+    int phase = 0;
+    const auto push = [&](int offset) {
+        const auto frame = videoFrame(page, offset, ++phase, dark);
+        const auto result = stitcher.push(frame);
+        if (result == Both::Lost)
+            qDebug().noquote() << offset << stitcher.explain(frame);
+        return result;
+    };
+    const int start = 694;
+    QCOMPARE(push(start), Both::Started);
+    for (int i = 1; i <= 6; ++i) {
+        QCOMPARE(push(start + step * i), step ? Both::GrewDown : Both::Unchanged);
+        QCOMPARE(stitcher.position(), step * i);
+    }
+    for (int i = 5; i >= -2; --i)
+        QCOMPARE(push(start + step * i), !step ? Both::Unchanged : i < 0 ? Both::GrewUp : Both::Inside);
+    for (int i = -1; i <= 7; ++i)
+        QCOMPARE(push(start + step * i), !step ? Both::Unchanged : i > 6 ? Both::GrewDown : Both::Inside);
+    const auto image = stitcher.image();
+    QCOMPARE(image.size(), QSize(kFeedWidth, kFeedHeight + step * 9));
+    for (int y = 46; y < image.height(); ++y) {
+        const int gray = qGray(image.pixel(8, y));
+        QCOMPARE(gray > 100 && gray < 165, (start - 2 * step + y) % 136 == 135);
+    }
+}
+
+void TestStitcher::videoWithIntermediateFrame()
+{
+    for (bool dark : {false, true}) {
+        const QImage page = commentPage(148, dark);
+        // At the ends of this move, the overlap is almost entirely video.
+        // A frame halfway through has enough visible text on either side.
+        for (int start : {556, 569, 582, 595, 608, 634}) {
+            ScrollStitcher capture;
+            QCOMPARE(capture.push(videoFrame(page, start, 1, dark)), Both::Started);
+            const QImage middle = videoFrame(page, start + 72, 2, dark);
+            QCOMPARE(capture.push(videoFrame(page, start + 145, 3, dark), middle), Both::GrewDown);
+            QCOMPARE(capture.lastAdded(), 145);
+            QCOMPARE(capture.position(), 145);
+            QCOMPARE(capture.push(videoFrame(page, start, 4, dark), middle), Both::Inside);
+            QCOMPARE(capture.position(), 0);
+            QCOMPARE(capture.height(), kFeedHeight + 145);
+        }
+    }
+}
+
+void TestStitcher::fixedBrowserBarAroundVideo()
+{
+    const QImage page = commentPage(148, true);
+    const QImage toolbar = denseImage(kFeedWidth, 106, 15);
+    const auto frame = [&](int y, int phase) {
+        const QImage feed = videoFrame(page, y, phase, true);
+        QImage result(kFeedWidth, kFeedHeight + toolbar.height(), QImage::Format_RGB32);
+        paste(result, toolbar, 0);
+        paste(result, feed, toolbar.height());
+        return result;
+    };
+    ScrollStitcher capture;
+    QCOMPARE(capture.push(frame(680, 1)), Both::Started);
+    int phase = 1;
+    for (int y : {681, 694, 710, 749})
+        QCOMPARE(capture.push(frame(y, ++phase)), Both::GrewDown);
+    QCOMPARE(capture.push(frame(710, ++phase)), Both::Inside);
+    QCOMPARE(capture.push(frame(662, ++phase)), Both::GrewUp);
+    const auto image = capture.image();
+    QCOMPARE(image.height(), kFeedHeight + toolbar.height() + 87);
+    QCOMPARE(image.copy(toolbar.rect()), toolbar);
+}
+
+void TestStitcher::movingSceneWithSparseEdges()
+{
+    const auto page = commentPage(148, true);
+    // A panning camera with mostly smooth colors. Only a narrow part of
+    // the video has many contours, and the player controls stay visible.
+    const auto frame = [&](int offset, int phase) {
+        QImage result = videoFrame(page, offset, phase, true);
+        QPainter p(&result);
+        p.setClipRect(0, 46, kFeedWidth, kFeedHeight - 46);
+        const int start = 816 - offset;
+        for (int y = 0; y < 326; ++y) {
+            const int level = 30 + y / 4 + (phase % 5) * 12;
+            p.fillRect(72, start + y, 528, 1, QColor(level, level + 12, level + 36));
+        }
+        p.drawImage(90 + phase % 6 * 28, start, denseImage(200, 300, 511));
+        p.fillRect(72, start + 300, 528, 26, QColor("#212329"));
+        p.setPen(Qt::white);
+        p.drawText(84, start + 319, QStringLiteral("Play   %1").arg(phase));
+        p.end();
+        return result;
+    };
+    ScrollStitcher capture;
+    QCOMPARE(capture.push(frame(670, 1)), Both::Started);
+    QCOMPARE(capture.push(frame(670, 2)), Both::Unchanged);
+    int phase = 2;
+    for (int y : {671, 686, 713, 750, 797, 864}) {
+        QCOMPARE(capture.push(frame(y, ++phase)), Both::GrewDown);
+        QCOMPARE(capture.position(), y - 670);
+    }
+    QCOMPARE(capture.push(frame(791, ++phase)), Both::Inside);
+    QCOMPARE(capture.height(), kFeedHeight + 194);
+}
+
+void TestStitcher::cameraPanInsideComments()
+{
+    const QImage page = commentPage(426, false);
+    const QImage scene = denseImage(528, 600, 215);
+    const auto view = [&](int offset, int camera) {
+        QImage frame = page.copy(0, offset, kFeedWidth, kFeedHeight);
+        QPainter p(&frame);
+        p.drawImage(72, 816 - offset, scene, 0, camera, 528, 300);
+        p.end();
+        return frame;
+    };
+    ScrollStitcher capture;
+    QCOMPARE(capture.push(view(651, 0)), Both::Started);
+    QCOMPARE(capture.push(view(674, 0)), Both::GrewDown);
+    // The player pans up while the same comments remain visible around it.
+    QCOMPARE(capture.push(view(674, 8)), Both::Unchanged);
+    QCOMPARE(capture.push(view(674, 16)), Both::Unchanged);
+    QCOMPARE(capture.position(), 23);
+    QCOMPARE(capture.push(view(706, 32)), Both::GrewDown);
+    QCOMPARE(capture.position(), 55);
+    QCOMPARE(capture.height(), kFeedHeight + 55);
+    // Opposite directions must not reverse the document's growth.
+    QCOMPARE(capture.push(view(722, 0)), Both::GrewDown);
+    QCOMPARE(capture.position(), 71);
+    QCOMPARE(capture.push(view(702, 32)), Both::Inside);
+    QCOMPARE(capture.position(), 51);
+    QCOMPARE(capture.height(), kFeedHeight + 71);
+    const auto image = capture.image();
+    QCOMPARE(image.copy(0, 0, 72, image.height()), page.copy(0, 651, 72, image.height()));
+}
+
+void TestStitcher::unrelatedPlayingVideos()
+{
+    const auto pageA = commentPage(7, false);
+    const auto pageB = commentPage(113, false);
+    ScrollStitcher stitcher;
+    const auto original = videoFrame(pageA, 682, 1, false);
+    QCOMPARE(stitcher.push(original), Both::Started);
+    for (int pos : {683, 712, 772, 894})
+        QCOMPARE(stitcher.push(videoFrame(pageB, pos, 2, false)), Both::Lost);
+    QCOMPARE(stitcher.image(), original);
+    QCOMPARE(stitcher.position(), 0);
 }
 
 void TestStitcher::unrelatedThreadsDoNotMatch()

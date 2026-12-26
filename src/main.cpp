@@ -38,6 +38,7 @@ int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("ohsnap"));
+    QApplication::setApplicationVersion(QStringLiteral(OHSNAP_VERSION));
     QApplication::setOrganizationName(QStringLiteral("ohsnap"));
     QApplication::setQuitOnLastWindowClosed(false);
     // Qt's style keeps drawn pieces in a 10 MB cache by default; every new panel adds
@@ -67,7 +68,7 @@ int main(int argc, char *argv[])
     }
 
     App ohsnap;
-    qInfo() << "ohsnap started";
+    qInfo() << "ohsnap started" << QApplication::applicationVersion();
 
     // --capture-now and --show-settings open those right away (handy while developing).
     if (args.contains(QStringLiteral("--capture-now")))

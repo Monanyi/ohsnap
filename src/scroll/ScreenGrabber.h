@@ -16,8 +16,9 @@ public:
 
     QRect rect() const { return m_rect; }
 
-    // The region as it is on screen now (Format_RGB32, a copy); null on failure.
-    QImage grab();
+    // Never aliases the writable GDI bitmap. Share an identical recent
+    // frame when possible, otherwise return fresh RGB32 pixels.
+    QImage grab(const QImage &recent = {});
 
 private:
     QRect m_rect;

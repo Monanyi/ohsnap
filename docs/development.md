@@ -31,7 +31,7 @@ ctest --test-dir build --output-on-failure
 | `.\test.bat` | 编译并运行核心逻辑、滚动拼接和离屏界面测试 |
 | `.\deploy.bat` | 构建并测试，将程序和运行库打包到 `dist/` |
 
-打包前请退出正在运行的便携版。`deploy.bat` 会同步覆盖 `dist/` 中的内容，保留 `ohsnap.ini` 和 `ohsnap.log`。请将个人文件放在输出目录之外。
+打包前请退出正在运行的便携版。`deploy.bat` 会更新 `dist/` 中的程序和运行库，保留配置、日志及其他已有文件。分发时请仅打包运行所需的文件和许可说明。
 
 ## 滚动截图测试
 
@@ -41,11 +41,21 @@ ctest --test-dir build --output-on-failure
 .\tests\scroll-smoke.ps1 -OhsnapPid (Get-Process ohsnap).Id -OutDir build\smoke -Scenario Both
 ```
 
-脚本会模拟键鼠操作，并将测试截图写入输出目录。测试时请勿操作键鼠。脚本结束后会尝试恢复剪贴板中的文字或图片，其他格式可能丢失。
+脚本会模拟键鼠操作，测试时请勿操作键鼠。默认会保存桌面截图，添加 `-NoScreenshots` 可仅在内存中比对像素。复制测试会尝试恢复剪贴板中的文字或图片，其他格式可能丢失。若要保持剪贴板不变，请使用 `-Finish Pin`。
 
 `-Scenario` 可选 `Down`、`Up`、`Both`、`Fast`、`Jump` 和 `Contents`。使用 `-Finish Pin` 测试长图贴图，使用 `-CancelSaveFirst` 检查取消保存后能否继续操作。
 
-`.\tests\probe.bat realScrollingViewport` 使用自动生成的列表，验证真实抓屏和拼接结果。省略参数还会测试内存、句柄和 CPU 占用。
+### 性能与拼接验证
+
+运行 `.\tests\probe.bat` 可测量私有内存、句柄和单核 CPU 占用。以下测试可以单独运行，不会模拟键鼠输入。
+
+| 命令 | 验证内容 |
+| --- | --- |
+| `.\tests\probe.bat realScrollingViewport` | 在 Windows 窗口中抓取列表，逐像素核对双向长图 |
+| `.\tests\probe.bat playingVideoViewport` | 在持续播放动态内容的评论区慢滚、反向滚动，检查长图高度和分隔线位置 |
+| `.\tests\probe.bat commentFeedSweep` | 检查明暗主题下不同滚动步长、中间帧恢复和跨评论串误拼 |
+| `.\tests\probe.bat longDocumentCost` | 测量 12,240 行长图的扩展、失配、重定位耗时和额外私有内存 |
+| `.\tests\probe.bat integerZoomPreservesPixels` | 逐像素验证两倍贴图 |
 
 ## 诊断选项
 

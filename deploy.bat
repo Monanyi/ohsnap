@@ -51,7 +51,8 @@ if errorlevel 1 (
 )
 
 if not exist "%DIST_DIR%" mkdir "%DIST_DIR%"
-robocopy "%STAGE_DIR%" "%DIST_DIR%" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XF ohsnap.ini ohsnap.log
+rem Update runtime files only. A user's saved screenshots may also be in dist.
+robocopy "%STAGE_DIR%" "%DIST_DIR%" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XF ohsnap.ini ohsnap.log
 if %ERRORLEVEL% GEQ 8 (
     echo [ERROR] Cannot update dist. Exit ohsnap from the system tray, then run deploy.bat again.
     exit /b 1

@@ -149,13 +149,14 @@ private:
     // nothing fits.
     static bool match(const QImage &previous, const QImage &next, const QVector<int> &columns, Details &d,
                       Comparison &result);
-    static QVector<int> changedColumns(const QImage &previous, const QImage &next);
+    static QVector<int> changedColumns(const QImage &previous, const QImage &next, quint32 mask = 0xffffff);
     // Of the changed columns, those whose details stayed in place (see the .cpp).
     static QVector<int> stillColumns(const QImage &previous, const QImage &next, const QVector<int> &columns,
                                      int top, int bottom);
     static Strips stripsOf(const QVector<int> &columns);
-    static Cells cellsOf(const QImage &frame, const Strips &strips);
-    static Cells cellsOf(int rows, const std::function<const quint32 *(int)> &rowOf, const Strips &strips);
+    static Cells cellsOf(const QImage &frame, const Strips &strips, quint32 mask = 0xffffff);
+    static Cells cellsOf(int rows, const std::function<const quint32 *(int)> &rowOf, const Strips &strips,
+                         quint32 mask = 0xffffff);
     // How well rows [from, to) of `newer` fit rows [from + offset, to + offset) of
     // `older` (shift and direction left for the caller).
     static Fit fitOf(const Cells &newer, const Cells &older, int from, int to, int offset);
@@ -179,7 +180,7 @@ private:
 
     int m_maxHeight;
     qint64 m_maxBytes;
-    QImage m_canvas;            // capacity grows by doubling; rows below m_height are unused
+    QImage m_canvas;            // circular storage with spare rows for either direction
     int m_height = 0;
     int m_lastAdded = 0;
     int m_origin = 0;   // physical row containing logical row zero in the circular buffer

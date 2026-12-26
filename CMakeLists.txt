@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(ohsnap VERSION 0.1.0 LANGUAGES CXX)
+project(ohsnap VERSION 0.1.1 LANGUAGES CXX RC)
 
 include(CTest)
 
@@ -71,14 +71,17 @@ target_link_libraries(ohsnap_ui PUBLIC
     Qt6::Widgets
 )
 
+configure_file(src/ohsnap.rc.in ohsnap.rc @ONLY)
 qt_add_executable(ohsnap
     WIN32
     src/main.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/ohsnap.rc"
 )
 
+target_compile_definitions(ohsnap PRIVATE OHSNAP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(ohsnap PRIVATE ohsnap_ui)
 
-# Release builds ship without symbols (the exe drops from about 400 KB to 210 KB).
+# Release builds ship without debugging symbols.
 if(MINGW)
     target_link_options(ohsnap PRIVATE $<$<CONFIG:Release>:-s>)
 endif()
@@ -89,7 +92,7 @@ if(BUILD_TESTING)
     target_link_libraries(ohsnap_tests PRIVATE ohsnap_core Qt6::Test)
     add_test(NAME ohsnap_tests COMMAND ohsnap_tests)
 
-    qt_add_executable(ohsnap_stitcher_tests tests/test_stitcher.cpp)
+    qt_add_executable(ohsnap_stitcher_tests tests/test_stitcher.cpp tests/CommentFeed.h)
     target_link_libraries(ohsnap_stitcher_tests PRIVATE ohsnap_core Qt6::Test)
     add_test(NAME ohsnap_stitcher_tests COMMAND ohsnap_stitcher_tests)
 
@@ -99,8 +102,8 @@ if(BUILD_TESTING)
     add_test(NAME ohsnap_widget_tests COMMAND ohsnap_widget_tests -platform offscreen)
     set_tests_properties(ohsnap_widget_tests PROPERTIES ENVIRONMENT "QT_QPA_FONTDIR=$ENV{WINDIR}/Fonts")
 
-    # Opens real (invisible, click-through) windows to measure memory, handles and
+    # Opens real, non-activating test windows to measure memory, handles and
     # CPU, so it is not part of ctest: run it with tests\probe.bat.
-    qt_add_executable(ohsnap_ui_probe tests/probe_ui.cpp)
+    qt_add_executable(ohsnap_ui_probe tests/probe_ui.cpp tests/CommentFeed.h)
     target_link_libraries(ohsnap_ui_probe PRIVATE ohsnap_ui Qt6::Test psapi)
 endif()

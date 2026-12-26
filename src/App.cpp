@@ -32,7 +32,7 @@ App::~App() = default;
 void App::setupTray()
 {
     m_tray = new QSystemTrayIcon(QApplication::windowIcon(), this);
-    m_tray->setToolTip(tr("ohsnap 截图"));
+    m_tray->setToolTip(tr("ohsnap %1 截图").arg(QApplication::applicationVersion()));
 
     m_trayMenu = std::make_unique<QMenu>();
     Appearance::styleMenu(m_trayMenu.get());

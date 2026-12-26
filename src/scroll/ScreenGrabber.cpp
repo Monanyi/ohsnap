@@ -1,5 +1,6 @@
 #include "ScreenGrabber.h"
 
+#include <cstring>
 #include <windows.h>
 
 ScreenGrabber::ScreenGrabber(const QRect &nativeRect)
@@ -28,8 +29,9 @@ ScreenGrabber::ScreenGrabber(const QRect &nativeRect)
     if (!bitmap)
         return;
     m_bitmap = bitmap;
-    m_bits = static_cast<uchar *>(bits);
     m_oldBitmap = SelectObject(memory, bitmap);
+    if (m_oldBitmap)
+        m_bits = static_cast<uchar *>(bits);
 }
 
 ScreenGrabber::~ScreenGrabber()
@@ -45,7 +47,7 @@ ScreenGrabber::~ScreenGrabber()
         ReleaseDC(nullptr, static_cast<HDC>(m_screenDc));
 }
 
-QImage ScreenGrabber::grab()
+QImage ScreenGrabber::grab(const QImage &recent)
 {
     if (!m_bits)
         return {};
@@ -53,7 +55,14 @@ QImage ScreenGrabber::grab()
                 static_cast<HDC>(m_screenDc), m_rect.x(), m_rect.y(), SRCCOPY)) {
         return {};
     }
-    GdiFlush();
+    if (!GdiFlush())
+        return {};
+    // The common idle/settled case needs no new full-screen allocation.
+    // If GDI supplied zero alpha this check fails safely and we normalize it below.
+    if (recent.size() == m_rect.size() && recent.format() == QImage::Format_RGB32
+        && recent.bytesPerLine() == qsizetype(m_rect.width()) * 4
+        && std::memcmp(m_bits, recent.constBits(), size_t(recent.sizeInBytes())) == 0)
+        return recent;
 
     // GDI does not promise anything about the fourth byte of a 32-bit pixel (it
     // happens to be 0xff on the machines tried), while Format_RGB32 requires 0xff

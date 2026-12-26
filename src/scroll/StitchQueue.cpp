@@ -28,7 +28,7 @@ void StitchQueue::submit(Batch batch)
     if (m_cancelled || m_export || batch.frame.isNull())
         return;
     // Keep the newest view under load. Preserve a waypoint for a fast fling.
-    if (m_pending)
+    if (m_pending && m_pending->frame.cacheKey() != batch.frame.cacheKey())
         batch.bridge = m_pending->frame;
     m_pending = std::move(batch);
     dispatch();
@@ -80,8 +80,8 @@ StitchQueue::Update StitchQueue::process(const Batch &batch)
     Update result;
     const int oldHeight = m_document.height();
     const int oldPosition = m_document.position();
-    const auto push = [&](const QImage &frame) {
-        const Outcome outcome = m_document.push(frame);
+    const auto push = [&](const QImage &frame, const QImage &bridge = QImage()) {
+        const Outcome outcome = m_document.push(frame, bridge);
         static const QString dump = qEnvironmentVariable("OHSNAP_SCROLL_DUMP");
         if (!dump.isEmpty()) {
             frame.save(QDir(dump).filePath(QStringLiteral("%1-%2.bmp")
@@ -90,17 +90,13 @@ StitchQueue::Update StitchQueue::process(const Batch &batch)
         }
         return outcome;
     };
-    if (m_document.isEmpty() && !batch.bridge.isNull()) {
+    const bool initial = m_document.isEmpty();
+    if (initial && !batch.bridge.isNull()) {
         const auto movement = Stitcher::compare(batch.bridge, batch.frame).kind;
         if (movement == Stitcher::Comparison::Down || movement == Stitcher::Comparison::Up)
             push(batch.bridge);
     }
-    result.outcome = push(batch.frame);
-    if (result.outcome == Outcome::Lost && !batch.bridge.isNull()) {
-        const auto step = push(batch.bridge);
-        if (step != Outcome::Lost)
-            result.outcome = push(batch.frame);
-    }
+    result.outcome = push(batch.frame, initial ? QImage() : batch.bridge);
     if (result.outcome == Outcome::Lost && !m_lost && batch.diagnostics)
         result.diagnostic = m_document.explain(batch.frame);
     m_lost = result.outcome == Outcome::Lost;
@@ -120,8 +116,7 @@ StitchQueue::Update StitchQueue::process(const Batch &batch)
         result.previewRows = qMin(result.height, qMax(view + view / 2, fill));
         result.previewStart = qBound(0, result.position - (result.previewRows - view) / 2,
                                      result.height - result.previewRows);
-        result.preview = m_document.slice(result.previewStart, result.previewRows)
-                             .scaled(batch.previewSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        result.preview = m_document.preview(result.previewStart, result.previewRows, batch.previewSize);
     }
     result.elapsed = elapsed.elapsed();
     return result;

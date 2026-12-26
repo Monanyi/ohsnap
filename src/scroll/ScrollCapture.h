@@ -59,6 +59,7 @@ private:
     void flushFrames();
     void submit(const QImage &frame, const QImage &bridge = {});
     void applyUpdate(const StitchQueue::Update &update);
+    void stopForScreenChange();
     void updatePreview();
     void showStatus(const QString &text, bool warning = false);
     void showSize();
@@ -66,6 +67,7 @@ private:
     void setEscapeEnabled(bool enabled);
     void finishWith(Finish how);
     void finishExport(const QImage &image);
+    void resumeCapture(const QString &message, bool warning);
     // Saves, or goes on capturing if the dialog is cancelled or the file not written.
     void saveOrResume(const QImage &image);
     void closeWindows();
@@ -91,8 +93,9 @@ private:
     int m_interval = 0;     // the polling interval in use, in ms
     QImage m_lastPushed;
     bool m_lost = false;        // the last frame pushed could not be placed
-    bool m_full = false;
+    bool m_full = false;        // sealed at the size limit or when the monitor changed
     bool m_finishing = false;
+    bool m_gapKnown = false;
     Finish m_finish = Finish::Cancel;
     bool m_paused = false;
     bool m_resuming = false;

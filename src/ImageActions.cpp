@@ -11,6 +11,7 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QMessageBox>
+#include <QSaveFile>
 
 namespace {
 
@@ -23,16 +24,33 @@ QString tr(const char *text)
 
 namespace ImageActions {
 
-void copyToClipboard(const QImage &image)
+bool copyToClipboard(const QImage &image)
 {
-    QGuiApplication::clipboard()->setImage(image);
+    if (image.isNull())
+        return false;
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    clipboard->setImage(image);
+    return clipboard->ownsClipboard();
+}
+
+bool saveImage(const QImage &image, const QString &path)
+{
+    if (image.isNull())
+        return false;
+    const QByteArray format = QFileInfo(path).suffix().toLower().toLatin1();
+    const bool jpeg = format == "jpg" || format == "jpeg";
+    if (!jpeg && format != "png" && format != "bmp")
+        return false;
+    QSaveFile file(path);
+    return file.open(QIODevice::WriteOnly) && image.save(&file, format.constData(), jpeg ? 95 : -1)
+           && file.commit();
 }
 
 bool saveWithDialog(const QImage &image, QWidget *parent)
 {
     Settings &settings = Settings::instance();
     const QString dir = settings.saveDir();
-    const QString name = QStringLiteral("ohsnap_%1.png")
+    const QString name = QStringLiteral("ohsnap_%1")
                              .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss")));
 
     const QString png = tr("PNG 图片 (*.png)");
@@ -50,13 +68,19 @@ bool saveWithDialog(const QImage &image, QWidget *parent)
         path += chosenFilter == jpeg ? QStringLiteral(".jpg")
                 : chosenFilter == bmp ? QStringLiteral(".bmp")
                                       : QStringLiteral(".png");
+        // The dialog could only confirm the name it returned, not the
+        // different name we just constructed by appending a suffix.
+        if (QFileInfo::exists(path)
+            && QMessageBox::question(parent, tr("替换文件"),
+                                     tr("文件已经存在，是否替换？\n%1").arg(QDir::toNativeSeparators(path)),
+                                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return false;
     }
-    const QString suffix = QFileInfo(path).suffix().toLower();
-    const int quality = (suffix == QLatin1String("jpg") || suffix == QLatin1String("jpeg")) ? 95 : -1;
 
-    if (!image.save(path, nullptr, quality)) {
+    if (!saveImage(image, path)) {
         QMessageBox::warning(parent, QStringLiteral("ohsnap"),
-                             tr("无法保存到：\n%1").arg(QDir::toNativeSeparators(path)));
+                             tr("无法保存图片。请检查文件名、目录权限和剩余空间。\n%1")
+                                 .arg(QDir::toNativeSeparators(path)));
         return false;
     }
     if (settings.get(Setting::RememberSaveDir).toBool())

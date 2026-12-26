@@ -35,9 +35,11 @@
 #
 # -CancelSaveFirst presses "save" before finishing and closes the file dialog without
 # saving (a window message, no input): the capture must still be there, unharmed.
+# -NoScreenshots runs the same pixel comparisons in memory and writes no images.
 
 param([int]$OhsnapPid, [string]$OutDir, [ValidateSet("Copy", "Pin")][string]$Finish = "Copy",
-      [ValidateSet("Down", "Up", "Both", "Fast", "Jump", "Contents")][string]$Scenario = "Down", [switch]$CancelSaveFirst)
+      [ValidateSet("Down", "Up", "Both", "Fast", "Jump", "Contents")][string]$Scenario = "Down",
+      [switch]$CancelSaveFirst, [switch]$NoScreenshots)
 
 # Start line, wheel notches per step (negative scrolls down), pause after each step.
 $plans = @{
@@ -91,8 +93,17 @@ function Check([string]$what, [bool]$ok, [string]$detail) {
   if (-not $ok) { $script:failures++ }
 }
 function ReadState {
-  $v = (Get-Content $stateFile -ErrorAction Stop).Split(" ") | ForEach-Object { [int]$_ }
-  [pscustomobject]@{ Left = $v[0]; Top = $v[1]; Right = $v[2]; Bottom = $v[3]; TopIndex = $v[4]; ItemHeight = $v[5] }
+  # The target rewrites this file every 100 ms. A reader can see the
+  # truncated file before the new line has been written completely.
+  for ($attempt = 0; $attempt -lt 20; $attempt++) {
+    $line = Get-Content -LiteralPath $stateFile -Raw -ErrorAction SilentlyContinue
+    if ($line -match '\A(?:-?\d+ ){4}\d+ [1-9]\d*\r?\n\z') {
+      [int[]]$v = $line.Trim().Split(" ")
+      return [pscustomobject]@{ Left = $v[0]; Top = $v[1]; Right = $v[2]; Bottom = $v[3]; TopIndex = $v[4]; ItemHeight = $v[5] }
+    }
+    Start-Sleep -Milliseconds 15
+  }
+  throw "STOPPED: did not receive a complete position from the scrolling target"
 }
 # While scrolling only wheel input is sent, and Windows gives it to the window under
 # the cursor, whichever window is in front (after the overlay closes that is usually
@@ -106,12 +117,12 @@ function Assert-ListUnderCursor([int]$x, [int]$y) {
   }
 }
 function CropShot([string]$name, [System.Drawing.Rectangle]$rect) {
-  $path = Join-Path $OutDir $name
-  Shot $path
-  $full = [System.Drawing.Bitmap]::FromFile($path)
-  $crop = $full.Clone($rect, [System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
-  $full.Dispose()
-  $crop.Save($path); $crop
+  $crop = New-Object System.Drawing.Bitmap $rect.Width, $rect.Height, ([System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
+  $graphics = [System.Drawing.Graphics]::FromImage($crop)
+  try { $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $crop.Size) }
+  finally { $graphics.Dispose() }
+  if (-not $NoScreenshots) { $crop.Save((Join-Path $OutDir $name)) }
+  return $crop
 }
 # A reference shot only once the region holds still: popups such as the input method's
 # mode indicator, shown for a moment when a window takes the focus, must not be in it.
@@ -121,7 +132,9 @@ function StableCropShot([string]$name, [System.Drawing.Rectangle]$rect) {
   for ($i = 0; $i -lt 10; $i++) {
     Start-Sleep -Milliseconds 400
     $current = CropShot $name $rect
-    if ([W]::CountDifferences($previous, $whole, $current, $whole) -eq 0) { return $current }
+    $stable = [W]::CountDifferences($previous, $whole, $current, $whole) -eq 0
+    $previous.Dispose()
+    if ($stable) { return $current }
     $previous = $current
   }
   throw "STOPPED: the region never held still for a reference shot"
@@ -129,13 +142,15 @@ function StableCropShot([string]$name, [System.Drawing.Rectangle]$rect) {
 
 $saveDialogTitle = [string][char]0x4FDD + [char]0x5B58 + [char]0x622A + [char]0x56FE     # "保存截图"
 $stateFile = Join-Path $OutDir "target.txt"
-Remove-Item $stateFile -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $stateFile -ErrorAction SilentlyContinue
 $orig = SavedCursor
 $origFront = [W2]::GetForegroundWindow()    # given the focus back at the end
 
 $savedText = $null; $savedImage = $null
-if ([System.Windows.Forms.Clipboard]::ContainsImage()) { $savedImage = [System.Windows.Forms.Clipboard]::GetImage() }
-elseif ([System.Windows.Forms.Clipboard]::ContainsText()) { $savedText = [System.Windows.Forms.Clipboard]::GetText() }
+if ($Finish -eq "Copy") {
+  if ([System.Windows.Forms.Clipboard]::ContainsImage()) { $savedImage = [System.Windows.Forms.Clipboard]::GetImage() }
+  elseif ([System.Windows.Forms.Clipboard]::ContainsText()) { $savedText = [System.Windows.Forms.Clipboard]::GetText() }
+}
 
 # Scrolls the list to a line through its command file and waits until it is there.
 function MoveListTo([int]$index) {
@@ -174,7 +189,7 @@ try {
   $cx = $region.Left + [int]($region.Width / 2); $cy = $region.Top + [int]($region.Height / 2)
   [W]::SetCursorPos($cx, $cy) | Out-Null; Start-Sleep -Milliseconds 200
   Assert-ListUnderCursor $cx $cy
-  [void](StableCropShot "1_before.png" $region)     # waits out popups such as the input method's indicator
+  (StableCropShot "1_before.png" $region).Dispose()     # wait out temporary overlays
 
   Key 0x70 -Unguarded   # F1, a global hotkey
   Start-Sleep -Milliseconds 900
@@ -195,7 +210,7 @@ try {
   $border = $region.Left - $f.Left
   Check "frame sits just outside the region" ($border -ge 2 -and $f -eq [System.Drawing.Rectangle]::Inflate($region, $border, $border)) "frame $f, region $region"
   Check "panel does not cover the region" (-not ([W]::Rect($panel)).IntersectsWith($region)) "panel $([W]::Rect($panel))"
-  Shot (Join-Path $OutDir "2_scrolling.png")
+  if (-not $NoScreenshots) { Shot (Join-Path $OutDir "2_scrolling.png") }
 
   $p = Get-Process -Id $OhsnapPid
   if ($Scenario -eq "Down") {
@@ -228,7 +243,7 @@ try {
   $highest = [math]::Min($highest, $now); $lowest = [math]::Max($lowest, $now)
   $p.Refresh(); $scrollCpu = ($p.TotalProcessorTime - $cpu0).TotalMilliseconds / ((Get-Date) - $t0).TotalMilliseconds * 100
   "perf: scrolling: {0:N1}% of one core, private memory {1:N1} MB" -f $scrollCpu, ($p.PrivateMemorySize64 / 1MB)
-  Shot (Join-Path $OutDir "4_panel.png")
+  if (-not $NoScreenshots) { Shot (Join-Path $OutDir "4_panel.png") }
   $scrolled = ($lowest - $highest) * $s.ItemHeight
   "lines reached: $highest to $lowest (ended at $now) = $scrolled px beyond one screen"
   if ($logLines -ge 0) {
@@ -279,7 +294,7 @@ try {
     Check "the pin uses the work area's height" ($pin.Height -ge $work.Height - 1) "pin height $($pin.Height), work area $($work.Height)"
     $aspect = ($pin.Width / $pin.Height) / ($region.Width / $expectedHeight)
     Check "the pin keeps the long image's proportions" ([math]::Abs($aspect - 1) -lt 0.01) "pin $($pin.Width)x$($pin.Height), image $($region.Width)x$expectedHeight"
-    Shot (Join-Path $OutDir "5_pinned.png")
+    if (-not $NoScreenshots) { Shot (Join-Path $OutDir "5_pinned.png") }
     # A real click lets the pin take the focus; a button pressed through UI Automation
     # gives Windows no input to justify it, so the focus may stay where it was.
     if ([W]::ForegroundPid() -eq $OhsnapPid) {
@@ -298,7 +313,7 @@ try {
     $result = [System.Windows.Forms.Clipboard]::GetImage()
     if (-not $result) { throw "STOPPED: no image on the clipboard" }
     $result = $result.Clone((New-Object System.Drawing.Rectangle 0, 0, $result.Width, $result.Height), [System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
-    $result.Save((Join-Path $OutDir "5_result.png"))
+    if (-not $NoScreenshots) { $result.Save((Join-Path $OutDir "5_result.png")) }
     if ($Scenario -eq "Contents") {
       # It ends where the labels and the highlight begin: the panel's blank first columns stay.
       $panelLeft = ($s.Right - $contentsWidth) - $region.Left
@@ -324,6 +339,7 @@ try {
   }
 } catch {
   $_.Exception.Message
+  $_.InvocationInfo.PositionMessage
   $failures++
 } finally {
   # Leave nothing open. A save dialog left open goes first, by window message: while it

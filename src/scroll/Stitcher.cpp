@@ -26,21 +26,8 @@ constexpr int kMaxStrips = 32;
 constexpr int kCandidates = 8;
 constexpr int kMaxRepeats = 16;
 
-// Compare again at lower color precision only if full precision found no match.
-// The canvas always gets original pixels.
-QImage reducedColor(const QImage &input)
-{
-    QImage result(input.size(), QImage::Format_RGB32);
-    if (result.isNull())
-        return {};
-    for (int y = 0; y < input.height(); ++y) {
-        const auto *src = reinterpret_cast<const QRgb *>(input.constScanLine(y));
-        auto *dst = reinterpret_cast<QRgb *>(result.scanLine(y));
-        for (int x = 0; x < input.width(); ++x)
-            dst[x] = (src[x] & 0x00f0f0f0) | 0xff000000;
-    }
-    return result;
-}
+// Reduce precision only while comparing. No extra full-size images are needed.
+constexpr quint32 kReducedRgb = 0xf0f0f0;
 
 void copyRows(QImage &dst, int target, const QImage &src, int first, int count)
 {
@@ -69,15 +56,15 @@ inline quint64 rotateLeft(quint64 value, int bits)
 // is not `first`. Four independent lanes take two pixels each per step, so their
 // multiplications overlap: hashing one pixel after the other, each waiting for the
 // last multiplication, took most of the time of comparing two frames.
-quint64 addPixels(quint64 hash, const quint32 *pixels, int count, quint32 first, bool &differs)
+quint64 addPixels(quint64 hash, const quint32 *pixels, int count, quint32 first, bool &differs, quint32 mask)
 {
     constexpr quint64 kMultiplier = 0x9e3779b97f4a7c15ull;
-    constexpr quint64 kRgb = 0x00ffffff00ffffffull;
-    const quint64 firstTwice = ((quint64(first) << 32) | first) & kRgb;
+    const quint64 maskTwice = (quint64(mask) << 32) | mask;
+    const quint64 firstTwice = ((quint64(first) << 32) | first) & maskTwice;
     const auto step = [&](quint64 &lane, quint64 &difference, const quint32 *two) {
         quint64 value;
         std::memcpy(&value, two, sizeof(value));
-        value &= kRgb;
+        value &= maskTwice;
         difference |= value ^ firstTwice;
         lane = rotateLeft((lane ^ value) * kMultiplier, 29);
     };
@@ -91,8 +78,8 @@ quint64 addPixels(quint64 hash, const quint32 *pixels, int count, quint32 first,
         step(lane3, difference1, pixels + i + 6);
     }
     for (; i < count; ++i) {
-        const quint64 pixel = pixels[i] & 0xffffff;
-        difference0 |= pixel ^ (first & 0xffffff);
+        const quint64 pixel = pixels[i] & mask;
+        difference0 |= pixel ^ (first & mask);
         lane0 = rotateLeft((lane0 ^ pixel) * kMultiplier, 29);
     }
     differs = differs || (difference0 | difference1) != 0;
@@ -138,7 +125,7 @@ Stitcher::Stitcher(int maxHeight, qint64 maxBytes)
 // Only columns that changed between the two frames can tell how far the content
 // moved. Leaving the others out keeps parts that stay put, such as a navigation bar
 // beside the page, from spoiling every row they cross.
-QVector<int> Stitcher::changedColumns(const QImage &previous, const QImage &next)
+QVector<int> Stitcher::changedColumns(const QImage &previous, const QImage &next, quint32 mask)
 {
     const int width = next.width() - ignoredRightColumns(next.width());
     QVector<bool> changed(width, false);
@@ -153,7 +140,7 @@ QVector<int> Stitcher::changedColumns(const QImage &previous, const QImage &next
             continue;
         qsizetype kept = 0;
         for (const int x : std::as_const(unknown)) {
-            if (((a[x] ^ b[x]) & 0xffffff) != 0)
+            if (((a[x] ^ b[x]) & mask) != 0)
                 changed[x] = true;
             else
                 unknown[kept++] = x;
@@ -192,13 +179,14 @@ Stitcher::Strips Stitcher::stripsOf(const QVector<int> &columns)
     return strips;
 }
 
-Stitcher::Cells Stitcher::cellsOf(const QImage &frame, const Strips &strips)
+Stitcher::Cells Stitcher::cellsOf(const QImage &frame, const Strips &strips, quint32 mask)
 {
     return cellsOf(frame.height(), [&](int row) { return reinterpret_cast<const quint32 *>(frame.constScanLine(row)); },
-                   strips);
+                   strips, mask);
 }
 
-Stitcher::Cells Stitcher::cellsOf(int rows, const std::function<const quint32 *(int)> &rowOf, const Strips &strips)
+Stitcher::Cells Stitcher::cellsOf(int rows, const std::function<const quint32 *(int)> &rowOf, const Strips &strips,
+                                  quint32 mask)
 {
     // Runs of neighbouring columns within a strip, hashed a run at a time.
     struct Run
@@ -232,7 +220,7 @@ Stitcher::Cells Stitcher::cellsOf(int rows, const std::function<const quint32 *(
         for (const Run &run : std::as_const(runs)) {
             bool differs = informative[run.strip];
             hash[run.strip] = addPixels(hash[run.strip], pixels + run.first, run.count, pixels[firstColumn[run.strip]],
-                                        differs);
+                                        differs, mask);
             informative[run.strip] = differs;
         }
     }
@@ -335,8 +323,21 @@ struct EdgeMatch
     int last = 0;
 };
 
+// Sample the canvas only when looking for a position deep in a long capture.
+// Every row of the incoming view still votes, so one-pixel offsets are possible.
+// Vary the phase from block to block to avoid always sampling between text lines.
+int searchStride(int rows, int height)
+{
+    return rows > 2 * height ? qBound(1, height / 96, 8) : 1;
+}
+
+int sampleRow(int block, int stride, int rows)
+{
+    return qMin(rows - 1, block * stride + block % stride);
+}
+
 EdgeMatch matchEdges(const QImage &view, int rows, const std::function<const uchar *(int)> &rowOf,
-                     int left, int right, bool locating)
+                     int left, int right, bool locating, int top, int bottom)
 {
     const int width = right - left;
     const int height = view.height();
@@ -362,6 +363,21 @@ EdgeMatch matchEdges(const QImage &view, int rows, const std::function<const uch
         }
     };
 
+    // A camera pan or fade can change most colors in a row without
+    // producing many hard edges. Sample the original pixels as a second
+    // indication of a wide change, only on rows whose contours disagree.
+    const auto changedAcrossRow = [&](const uchar *a, const uchar *b) {
+        const auto *before = reinterpret_cast<const QRgb *>(a);
+        const auto *after = reinterpret_cast<const QRgb *>(b);
+        int changed = 0;
+        constexpr int kProbes = 32;
+        for (int i = 0; i < kProbes; ++i) {
+            const int x = left + width * i / kProbes;
+            changed += qAbs(qGray(before[x]) - qGray(after[x])) >= 10;
+        }
+        return changed * 2 >= kProbes;
+    };
+
     // Only distinctive contours unique within the view get to propose an
     // offset. Repeated reaction icons or separators cannot vote by themselves.
     QVector<quint64> codes(height * strips);
@@ -375,25 +391,39 @@ EdgeMatch matchEdges(const QImage &view, int rows, const std::function<const uch
     const int high = locating ? rows - height : height - 48;
     QVector<int> votes(high - low + 1, 0);
     quint64 reference[kMaxStrips];
-    for (int y = 0; y < rows; ++y) {
+    const int stride = searchStride(rows, height);
+    int stationary = 0;
+    for (int block = 0; block * stride < rows; ++block) {
+        const int y = sampleRow(block, stride, rows);
         describe(rowOf(y), reference);
         for (int k = 0; k < strips; ++k) {
             if (!reference[k])
                 continue;
             index.forEachRow(reference[k], k, [&](int i) {
                 const int offset = y - i;
+                if (!locating && (y < top || y >= bottom || i < top || i >= bottom)) {
+                    // A detailed browser toolbar can outvote all visible
+                    // comments. It cannot nominate a scroll displacement.
+                    stationary += offset == 0;
+                    return;
+                }
                 if (offset >= low && offset <= high)
                     ++votes[offset - low];
             }, 1);
         }
     }
+    // When only the video changes, all useful text may lie outside its
+    // changing rows. Use those anchors only if the body shows no movement.
+    const bool onlyFixed = stationary && *std::max_element(votes.cbegin(), votes.cend()) < 24;
+    if (onlyFixed)
+        votes[-low] += stationary;
     const auto ranked = mostVoted(votes, low, high, 2);
     if (ranked.isEmpty())
         return {};
     const int offset = ranked.first();
-    const int support = votes[offset - low];
-    const int runnerUp = ranked.size() > 1 ? votes[ranked.last() - low] : 0;
-    if (support < 24 || support < 2 * runnerUp)
+    const int sampled = votes[offset - low] * stride;
+    const int runnerUp = ranked.size() > 1 ? votes[ranked.last() - low] * stride : 0;
+    if (sampled < 24 || sampled < 2 * runnerUp)
         return {};
 
     // Verify the winning displacement on the full overlap, including features
@@ -401,12 +431,22 @@ EdgeMatch matchEdges(const QImage &view, int rows, const std::function<const uch
     // video to play, but require support across multiple strips and heights.
     int tested = 0;
     int similar = 0;
+    int support = 0;
     int goodRows = 0;
+    int changingRows = 0;
+    int changingCells = 0;
+    int animatedCells = 0;
+    int bodyDifferences = 0;
     quint64 agreeing = 0;
     EdgeMatch match;
     match.offset = offset;
-    for (int i = qMax(0, -offset); i < qMin(height, rows - offset); ++i) {
-        describe(rowOf(i + offset), reference);
+    // When checking for motion, both rows have to be outside the stationary
+    // chrome. When the page stands still, keep the text around a playing clip.
+    const int start = locating || !offset ? 0 : top + qMax(0, -offset);
+    const int end = locating || !offset ? height : bottom - qMax(0, offset);
+    for (int i = start; i < end; ++i) {
+        const uchar *line = rowOf(i + offset);
+        describe(line, reference);
         int rowTested = 0;
         int rowSimilar = 0;
         int rowAnchors = 0;
@@ -425,6 +465,23 @@ EdgeMatch matchEdges(const QImage &view, int rows, const std::function<const uch
         }
         tested += rowTested;
         similar += rowSimilar;
+        support += rowAnchors;
+        if (onlyFixed && i >= top && i < bottom)
+            bodyDifferences += rowTested - rowSimilar;
+        // Moving imagery produces long runs of dense, inconsistent edges.
+        // Count these separately. Short differences (names and numbers in
+        // otherwise similar posts) must still count against a candidate.
+        if (rowSimilar * 5 < rowTested
+            && (rowTested * 2 >= strips || changedAcrossRow(line, view.constScanLine(i)))) {
+            ++changingRows;
+            changingCells += rowTested - rowSimilar;
+            if (changingRows >= 24) {
+                animatedCells += changingCells;
+                changingCells = 0;
+            }
+        } else {
+            changingRows = changingCells = 0;
+        }
         // On one-pixel scrolls even a stationary title can have nearly
         // identical adjacent rows. Never put the seam through such a row.
         if (rowAnchors && rowSimilar >= 2 && rowSimilar * 3 >= rowTested * 2) {
@@ -438,10 +495,18 @@ EdgeMatch matchEdges(const QImage &view, int rows, const std::function<const uch
     // repeated controls shared even by two entirely unrelated threads.
     const bool broadMatch = similar * 5 >= tested * 3 && support * 4 >= similar;
     const bool uniqueMatch = support >= 72 && support >= 5 * runnerUp
-                             && support * 2 >= similar && similar * 5 >= tested;
-    match.found = goodRows >= 14 && match.last - match.first >= 40
-                  && qPopulationCount(agreeing) >= qMin(3, strips)
-                  && (broadMatch || uniqueMatch);
+                             && support * 2 >= similar
+                             && (similar * 5 >= tested || similar * 5 >= (tested - animatedCells) * 3);
+    // A large player may leave just two lines of text. A shorter stretch is
+    // safe only when almost every contour outside the player agrees and
+    // there are many distinct anchors, well ahead of the next displacement.
+    const bool aroundVideo = animatedCells > 0 && similar * 10 >= (tested - animatedCells) * 9
+                             && support >= 96 && support >= 3 * runnerUp && support * 3 >= similar
+                             && goodRows >= 12 && match.last - match.first >= 24;
+    match.found = (!onlyFixed || bodyDifferences <= animatedCells + 24)
+                  && support >= 24 && support >= 2 * runnerUp && qPopulationCount(agreeing) >= qMin(3, strips)
+                  && (aroundVideo || (goodRows >= 14 && match.last - match.first >= 40
+                                      && (broadMatch || uniqueMatch)));
     return match;
 }
 
@@ -514,7 +579,8 @@ EdgeMatch matchBrightness(const QImage &view, int rows, const std::function<cons
     const int low = locating ? 0 : -extent;
     const int high = locating ? rows - height : extent;
     QVector<int> votes(high - low + 1);
-    const int stride = qMax(1, int(evidence.size() + 127) / 128);
+    const int maxVotes = locating && rows > height * 2 ? 48 : 128;
+    const int stride = qMax(1, int(evidence.size() + maxVotes - 1) / maxVotes);
     for (int j = 0; j < evidence.size(); j += stride) {
         const int y = evidence[j];
         for (int d = qMax(low, top - y); d <= qMin(high, rows - (height - bottom) - y - 1); ++d) {
@@ -599,6 +665,10 @@ Stitcher::Fit Stitcher::evaluate(const Cells &before, const Cells &after, int to
     }
     fit.shift = shift;
     fit.down = down;
+    // A reaction bar can be the only exact match between distant posts.
+    // Do not commit a near-page jump on a single shared line of text.
+    if (shift > overlap && fit.equalRows < qMin(24, (bottom - top) / 10))
+        fit.accepted = false;
     return fit;
 }
 
@@ -668,7 +738,10 @@ int Stitcher::locate(const QImage &frameInput, int rows, const std::function<con
     std::iota(columns.begin(), columns.end(), first);
     const Strips strips = stripsOf(columns);
     const Cells view = cellsOf(frame, strips);
-    const Cells image = cellsOf(rows, [&](int row) { return reinterpret_cast<const quint32 *>(rowOf(row)); }, strips);
+    const int stride = searchStride(rows, height);
+    const int blocks = (rows + stride - 1) / stride;
+    const auto pixels = [&](int row) { return reinterpret_cast<const quint32 *>(rowOf(row)); };
+    const Cells image = cellsOf(blocks, [&](int b) { return pixels(sampleRow(b, stride, rows)); }, strips);
 
     // Votes as in candidates(), for the image row the frame's first row would lie at.
     // Only search positions fully inside the canvas. Extension past either
@@ -677,9 +750,10 @@ int Stitcher::locate(const QImage &frameInput, int rows, const std::function<con
     const int high = rows - height;
     const CellIndex index(view.hash.constData(), view.informative.constData(), strips.count, 0, height);
     QVector<int> votes(high - low + 1, 0);
-    for (int r = 0; r < rows; ++r) {
+    for (int b = 0; b < blocks; ++b) {
+        const int r = sampleRow(b, stride, rows);
         for (int k = 0; k < strips.count; ++k) {
-            const qsizetype c = qsizetype(r) * strips.count + k;
+            const qsizetype c = qsizetype(b) * strips.count + k;
             if (!image.informative[c])
                 continue;
             index.forEachRow(image.hash[c], k, [&](int i) {
@@ -697,7 +771,11 @@ int Stitcher::locate(const QImage &frameInput, int rows, const std::function<con
     int exact = 0;
     int exactOffset = -1;
     for (const int offset : mostVoted(votes, low, high, kCandidates)) {
-        const Fit fit = fitOf(view, image, qMax(0, -offset), qMin(height, rows - offset), offset);
+        // A sparse vote is never sufficient to place a frame. Check every
+        // row and every strip at the most promising positions.
+        const Cells candidate = stride == 1 ? image
+                                            : cellsOf(height, [&](int i) { return pixels(i + offset); }, strips);
+        const Fit fit = fitOf(view, candidate, 0, height, stride == 1 ? offset : 0);
         if (!fit.accepted)
             continue;
         ++accepted;
@@ -711,7 +789,7 @@ int Stitcher::locate(const QImage &frameInput, int rows, const std::function<con
         return exact == 1 ? exactOffset : -1;
     if (found >= 0)
         return found;
-    const auto match = matchEdges(frame, rows, rowOf, first, end, true);
+    const auto match = matchEdges(frame, rows, rowOf, first, end, true, 0, height);
     if (match.found)
         return match.offset;
     const auto profile = matchBrightness(frame, rows, rowOf, first, end, true, 0, height);
@@ -777,8 +855,9 @@ bool Stitcher::match(const QImage &previous, const QImage &next, const QVector<i
 {
     const int height = next.height();
     d.strips = stripsOf(columns);
-    d.before = cellsOf(previous, d.strips);
-    d.after = cellsOf(next, d.strips);
+    const quint32 mask = d.reducedColor ? kReducedRgb : 0xffffff;
+    d.before = cellsOf(previous, d.strips, mask);
+    d.after = cellsOf(next, d.strips, mask);
     const int strips = d.strips.count;
     const auto inPlace = [&](int row) {
         return std::memcmp(d.after.hash.constData() + qsizetype(row) * strips,
@@ -910,7 +989,8 @@ Stitcher::Comparison Stitcher::compare(const QImage &previousInput, const QImage
     // Hover highlights, fading controls and inline media can spoil the hashes
     // of most rows at once. Compare the shapes in the moving part instead.
     const auto rowOf = [&](int row) { return previous.constScanLine(row); };
-    auto edges = matchEdges(next, previous.height(), rowOf, columns.first(), columns.last() + 1, false);
+    auto edges = matchEdges(next, previous.height(), rowOf, columns.first(), columns.last() + 1,
+                            false, d.top, d.bottom);
     if (!edges.found) {
         edges = matchBrightness(next, previous.height(), rowOf, columns.first(), columns.last() + 1,
                                 false, d.top, d.bottom);
@@ -942,17 +1022,15 @@ Stitcher::Comparison Stitcher::compare(const QImage &previousInput, const QImage
         result.kind = Comparison::Same;
         return result;
     }
-    const QImage before = reducedColor(previous);
-    const QImage after = reducedColor(next);
-    if (!before.isNull() && !after.isNull()) {
-        const auto changed = changedColumns(before, after);
+    const auto changed = changedColumns(previous, next, kReducedRgb);
+    if (changed.size() >= kMinChangedColumns) {
         Details retry;
+        retry.reducedColor = true;
         Comparison again;
-        if (changed.size() >= kMinChangedColumns && match(before, after, changed, retry, again)
+        if (match(previous, next, changed, retry, again)
             && (again.kind == Comparison::Down || again.kind == Comparison::Up)) {
             const Fit &fit = again.kind == Comparison::Down ? retry.down : retry.up;
             if (fit.equalRows >= 20 && fit.equalRows * 10 >= fit.informativeRows * 9) {
-                retry.reducedColor = true;
                 d = std::move(retry);
                 return again;
             }
@@ -1184,7 +1262,7 @@ void Stitcher::countColumns(const QImage &previous, const QImage &next, const Co
     }
 
     const int shift = comparison.shift;
-    const quint32 colorMask = details.reducedColor ? 0xf0f0f0 : 0xffffff;
+    const quint32 colorMask = details.reducedColor ? kReducedRgb : 0xffffff;
     for (int i = comparison.top; i < comparison.bottom - shift; ++i) {
         const quint64 *cellsNow = details.after.hash.constData() + qsizetype(i) * strips;
         const quint64 *cellsThen = details.before.hash.constData() + qsizetype(i + shift) * strips;
@@ -1234,7 +1312,7 @@ void Stitcher::writeRows(int target, const QImage &src, int first, int count)
 
 int Stitcher::rowLimit(int width) const
 {
-    return int(qMax<qint64>(0, qMin<qint64>(m_maxHeight, m_maxBytes / qMax(1, width * 4))));
+    return int(qMax<qint64>(0, qMin<qint64>(m_maxHeight, m_maxBytes / qMax<qint64>(1, qint64(width) * 4))));
 }
 
 bool Stitcher::reserve(int rows)
@@ -1247,7 +1325,14 @@ bool Stitcher::reserve(int rows)
     if (rows <= m_canvas.height() && m_appended)
         return true;
 
-    QImage grown(m_canvas.width(), qMin(limit, qMax(rows, m_canvas.height() * 2)), QImage::Format_RGB32);
+    // Double small captures to avoid frequent reallocations. Long images
+    // grow by at most half their size or 32 MiB, whichever is smaller.
+    // In particular a single new row cannot reserve another 100+ MiB.
+    const int capacity = m_canvas.height();
+    const qint64 rowBytes = qint64(m_canvas.width()) * 4;
+    const int extra = capacity * rowBytes < (16 << 20)
+                          ? capacity : qMin(capacity / 2, int((32 << 20) / rowBytes));
+    QImage grown(m_canvas.width(), qMin(limit, qMax(rows, capacity + extra)), QImage::Format_RGB32);
     if (grown.isNull())
         return false;
     const int contiguous = qMin(m_height, m_canvas.height() - m_origin);

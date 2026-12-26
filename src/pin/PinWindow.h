@@ -44,13 +44,14 @@ private:
     void zoomAround(qreal zoom, const QPoint &nativeAnchor);
     void resetZoom();
     void adjustOpacity(int steps);
+    QRectF hintRect() const;
     void showHint(const QString &text);
 
     void copyImage();
     void saveImage();
 
     QImage m_image;         // physical pixels, devicePixelRatio 1
-    QImage m_scaled;        // m_image resampled for the current window size
+    QImage m_thumbnail;     // area-filtered copy only when shrinking below 50%
 
     bool m_dragging = false;
     QPoint m_dragStartCursor;   // physical

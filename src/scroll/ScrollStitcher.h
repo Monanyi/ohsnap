@@ -24,7 +24,9 @@ public:
     explicit ScrollStitcher(int maxHeight = Stitcher::kDefaultMaxHeight,
                             qint64 maxBytes = Stitcher::kDefaultMaxBytes);
 
-    Outcome push(const QImage &frame);
+    // An optional intermediate view can bridge a fast scroll before we
+    // resort to searching the document for a previously seen position.
+    Outcome push(const QImage &frame, const QImage &bridge = {});
     static const char *outcomeName(Outcome outcome);
     bool isEmpty() const { return m_document.isEmpty(); }
     int width() const;
@@ -35,17 +37,20 @@ public:
     QImage image() const { return slice(0, height()); }
     QImage newestEnd(int rows, bool *atTop) const;
     QImage slice(int first, int count) const;
+    QImage preview(int first, int count, const QSize &bounds) const;
     QString explain(const QImage &frame) const { return Stitcher::explain(m_previous, frame); }
 
 private:
     std::pair<int, int> columns() const;
-    int locate(const QImage &frame, int begin, int limit) const;
+    void checkInnerMotion(const QImage &reference, const QImage &frame,
+                          Stitcher::Comparison &match, Stitcher::Details &details) const;
     Outcome place(const QImage &frame, int top, const QImage &reference,
                   const Stitcher::Comparison &match, Stitcher::Details &details);
 
     Stitcher m_document;
     QImage m_topFrame;
     QImage m_previous;
+    Stitcher::Comparison m_lastMotion;
     int m_position = 0;
     int m_direction = 0;
     bool m_grewUpLast = false;

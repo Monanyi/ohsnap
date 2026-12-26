@@ -21,7 +21,7 @@ const QColor kInactiveBorder(0x80, 0x80, 0x80);
 constexpr qreal kMaxZoom = 4.0;
 constexpr int kMinSide = 30;            // physical px; a pin never shrinks below this
 // Zooming in makes the window itself bigger, and Qt keeps a buffer as big as the whole
-// window, parts beyond the screen included (plus the scaled copy kept here). So a pin
+// window, parts beyond the screen included. So a pin
 // covers at most this many screens' worth of pixels: a full-screen pin zooms to 200%,
 // a quarter-screen one still to 400%. Without the limit, a full-screen pin at 400%
 // took about 470 MB.
@@ -36,7 +36,7 @@ qreal percentSetting(Setting setting)
 
 QPoint nativeCursorPos()
 {
-    POINT point;
+    POINT point = {};
     GetCursorPos(&point);
     return QPoint(point.x, point.y);
 }
@@ -57,8 +57,9 @@ PinWindow::PinWindow(const QImage &image)
     m_hintTimer.setSingleShot(true);
     m_hintTimer.setInterval(kHintMs);
     connect(&m_hintTimer, &QTimer::timeout, this, [this] {
+        const QRect dirty = hintRect().toAlignedRect();
         m_hint.clear();
-        update();
+        update(dirty);
     });
 }
 
@@ -99,8 +100,9 @@ void PinWindow::showAt(const QRect &logicalGeometry, const QPoint &nativeTopLeft
 
 QRect PinWindow::nativeGeometry() const
 {
-    RECT rect;
-    GetWindowRect(reinterpret_cast<HWND>(winId()), &rect);
+    RECT rect = {};
+    if (!GetWindowRect(reinterpret_cast<HWND>(winId()), &rect))
+        return QRect(pos() * devicePixelRatioF(), size() * devicePixelRatioF());
     return QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
 }
 
@@ -194,17 +196,25 @@ void PinWindow::adjustOpacity(int steps)
     showHint(tr("不透明度 %1%").arg(qRound(next * 100)));
 }
 
+QRectF PinWindow::hintRect() const
+{
+    if (m_hint.isEmpty())
+        return {};
+    const QFontMetricsF metrics(font());
+    return QRectF(6, 6, metrics.horizontalAdvance(m_hint) + 12, metrics.height() + 6);
+}
+
 void PinWindow::showHint(const QString &text)
 {
+    const QRectF old = hintRect();
     m_hint = text;
     m_hintTimer.start();
-    update();
+    update(old.united(hintRect()).toAlignedRect());
 }
 
 void PinWindow::copyImage()
 {
-    ImageActions::copyToClipboard(m_image);
-    showHint(tr("已复制"));
+    showHint(ImageActions::copyToClipboard(m_image) ? tr("已复制") : tr("复制失败，请重试"));
 }
 
 void PinWindow::saveImage()
@@ -220,13 +230,20 @@ void PinWindow::paintEvent(QPaintEvent *)
     const QSize device = nativeGeometry().size();
     painter.save();
     painter.scale(1.0 / devicePixelRatioF(), 1.0 / devicePixelRatioF());
-    if (device == m_image.size()) {
-        painter.drawImage(QPoint(0, 0), m_image);
-        m_scaled = QImage();    // back at 100%: the scaled copy is not needed any more
+    // Draw directly into Qt's backing store. A second full-size scaled image
+    // at 200% can cost more than 50 MiB by itself. Keep area filtering for
+    // small thumbnails so fine text does not disappear between samples.
+    if (device.width() * 2 < m_image.width() || device.height() * 2 < m_image.height()) {
+        if (m_thumbnail.size() != device)
+            m_thumbnail = m_image.scaled(device, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        painter.drawImage(QPoint(0, 0), m_thumbnail);
     } else {
-        if (m_scaled.size() != device)
-            m_scaled = m_image.scaled(device, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-        painter.drawImage(QPoint(0, 0), m_scaled);
+        m_thumbnail = {};
+        // Preserve pixel edges at exact multiples. Interpolate fractional
+        // scales to avoid uneven character strokes.
+        const bool exact = device.width() % m_image.width() == 0 && device.height() % m_image.height() == 0;
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, !exact);
+        painter.drawImage(QRect(QPoint(), device), m_image);
     }
 
     // Without a border a pinned white area would vanish into a white page behind it.
@@ -242,8 +259,7 @@ void PinWindow::paintEvent(QPaintEvent *)
 
     if (!m_hint.isEmpty()) {
         painter.setRenderHint(QPainter::Antialiasing);
-        const QFontMetricsF metrics(font());
-        const QRectF box(6, 6, metrics.horizontalAdvance(m_hint) + 12, metrics.height() + 6);
+        const QRectF box = hintRect();
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(27, 32, 50, 230));
         painter.drawRoundedRect(box, 6, 6);

@@ -16,6 +16,7 @@
 #include <QWindow>
 #include <QtMath>
 
+#include <utility>
 #include <windows.h>
 
 namespace {
@@ -51,10 +52,10 @@ QRect keepInside(QRect rect, const QRect &bounds)
 
 } // namespace
 
-CaptureOverlay::CaptureOverlay(QScreen *screen, const QImage &shot, QWidget *parent)
+CaptureOverlay::CaptureOverlay(QScreen *screen, QImage shot, QWidget *parent)
     : QWidget(parent, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool
                           | Qt::NoDropShadowWindowHint)
-    , m_shot(shot)
+    , m_shot(std::move(shot))
 {
     m_shot.setDevicePixelRatio(1.0);
     const QRect geometry = screen->geometry();
@@ -318,7 +319,11 @@ QRegion CaptureOverlay::decorationRegion() const
     QRegion region;
     if (m_selection.isValid()) {
         const qreal margin = kHandleSize + 2;
-        region += toLogical(m_selection).adjusted(-margin, -margin, margin, margin).toAlignedRect();
+        const QRectF box = toLogical(m_selection);
+        region += box.adjusted(-margin, -margin, margin, margin).toAlignedRect();
+        const QRectF inner = box.adjusted(margin, margin, -margin, -margin);
+        if (inner.isValid())
+            region -= inner.toAlignedRect();
         region += sizeLabelRect().adjusted(-1, -1, 1, 1).toAlignedRect();
     }
     if (magnifierVisible())
@@ -326,13 +331,15 @@ QRegion CaptureOverlay::decorationRegion() const
     return region;
 }
 
-// Repaints only what changed: the mask is uniform, so the union of the old and
-// new decorations covers every pixel that can differ between two frames.
+// Pixels inside both selections stay unchanged. A one-pixel adjustment
+// of a large region only needs its edges, labels and newly exposed area.
 void CaptureOverlay::refresh()
 {
     const QRegion now = decorationRegion();
-    update(now + m_lastDecoration);
+    const QRect area = m_selection.isValid() ? toLogical(m_selection).toAlignedRect() : QRect();
+    update(now + m_lastDecoration + (QRegion(area) ^ QRegion(m_lastSelectionArea)));
     m_lastDecoration = now;
+    m_lastSelectionArea = area;
 }
 
 void CaptureOverlay::paintEvent(QPaintEvent *event)
@@ -488,16 +495,21 @@ void CaptureOverlay::showToolbar()
     m_toolbar->raise();
 }
 
+QImage CaptureOverlay::selectedImage() const
+{
+    return m_selection == m_shot.rect() ? m_shot : m_shot.copy(m_selection);
+}
+
 void CaptureOverlay::requestCopy()
 {
     if (m_selection.isValid())
-        emit copyRequested(m_shot.copy(m_selection));
+        emit copyRequested(selectedImage());
 }
 
 void CaptureOverlay::requestSave()
 {
     if (m_selection.isValid())
-        emit saveRequested(m_shot.copy(m_selection));
+        emit saveRequested(selectedImage());
 }
 
 // The selection on the desktop in physical pixels. The overlay covers its monitor
@@ -517,7 +529,7 @@ QRect CaptureOverlay::logicalSelection() const
 void CaptureOverlay::requestPin()
 {
     if (m_selection.isValid())
-        emit pinRequested(m_shot.copy(m_selection), logicalSelection(), nativeSelection().topLeft());
+        emit pinRequested(selectedImage(), logicalSelection(), nativeSelection().topLeft());
 }
 
 void CaptureOverlay::requestScroll()
@@ -594,7 +606,8 @@ void CaptureOverlay::updateDrag(const QPointF &pos)
 void CaptureOverlay::mouseMoveEvent(QMouseEvent *event)
 {
     updateDrag(event->position());
-    refresh();
+    if (m_state != State::Selected)
+        refresh();
 }
 
 void CaptureOverlay::mouseReleaseEvent(QMouseEvent *event)

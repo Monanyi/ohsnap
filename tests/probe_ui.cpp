@@ -3,6 +3,7 @@
 // click-through and unable to take the focus. The scrolling test briefly shows
 // a generated document. Not part of ctest. Run tests\probe.bat separately.
 
+#include "CommentFeed.h"
 #include "pin/PinWindow.h"
 #include "scroll/ScreenGrabber.h"
 #include "scroll/ScrollCapture.h"
@@ -10,24 +11,21 @@
 
 #include <QApplication>
 #include <QLabel>
-#include <QLoggingCategory>
 #include <QPainter>
 #include <QPixmapCache>
-#include <QRegularExpression>
+#include <QRandomGenerator>
 #include <QScreen>
 #include <QSignalSpy>
 #include <QTest>
 #include <QToolButton>
 #include <QWheelEvent>
+#include <QtMath>
 
+#include <utility>
 #include <windows.h>
 #include <psapi.h>
 
 namespace {
-
-// What the scrolling capture's debug log ("push: <outcome> in <n> ms") reported.
-QMap<QString, int> g_pushes;
-qint64 g_pushMs = 0;
 
 double privateMb()
 {
@@ -125,12 +123,16 @@ class ProbeUi : public QObject
 
 private slots:
     void pinZoomMemoryIsBounded();
+    void integerZoomPreservesPixels();
     void pinsDoNotLeak();
     void scrollCapturesDoNotLeak();
     void realScrollingViewport();
+    void playingVideoViewport();
+    void commentFeedSweep();
     void scrollCaptureCost_data();
     void scrollCaptureCost();
     void fullScreenStepCosts();
+    void longDocumentCost();
 };
 
 void ProbeUi::pinZoomMemoryIsBounded()
@@ -164,6 +166,26 @@ void ProbeUi::pinZoomMemoryIsBounded()
              "a pin window may cover at most four screens' worth of pixels");
     QVERIFY2(peak - before < 200, "zooming a pin must not take hundreds of megabytes");
     QVERIFY2(zoomedOut - before < 60, "zooming back out gives the zoom memory back");
+}
+
+void ProbeUi::integerZoomPreservesPixels()
+{
+    const QImage original = noise(180, 140);
+    auto *pin = quietPin(original, QPoint(50, 50));
+    const QSize doubled = original.size() * 2;
+    SetWindowPos(reinterpret_cast<HWND>(pin->winId()), nullptr, 0, 0, doubled.width(), doubled.height(),
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    settle(80);
+    const auto rendered = pin->grab().toImage();
+    pin->close();
+    settle();
+    // Stay clear of the active/inactive outline and any DPI rounding at
+    // the far edges. Each source pixel should occupy exactly a 2x2 block.
+    QVERIFY(rendered.width() >= doubled.width() - 2 && rendered.height() >= doubled.height() - 2);
+    for (int y = 6; y < doubled.height() - 6; ++y) {
+        for (int x = 6; x < doubled.width() - 6; ++x)
+            QCOMPARE(rendered.pixel(x, y), original.pixel(x / 2, y / 2));
+    }
 }
 
 void ProbeUi::pinsDoNotLeak()
@@ -300,6 +322,123 @@ void ProbeUi::realScrollingViewport()
     qInfo("Verified native scrolling capture at %.2f scale, %d x %d pixels", ratio, w, h + 430);
 }
 
+// Exercise GDI, the settling timer, frame queue and both directions together.
+// The player keeps running even when we pause on a comment.
+void ProbeUi::playingVideoViewport()
+{
+    using namespace CommentFeed;
+    QScreen *screen = QGuiApplication::primaryScreen();
+    const qreal ratio = screen->devicePixelRatio();
+    QLabel target(nullptr, Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint
+                              | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput);
+    target.setAttribute(Qt::WA_ShowWithoutActivating);
+    target.setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    target.setGeometry(48, 48, qCeil(kFeedWidth / ratio), qCeil(kFeedHeight / ratio));
+    const auto page = commentPage(148, true);
+    int position = 600;
+    int phase = 0;
+    const auto render = [&] {
+        QImage image = videoFrame(page, position, ++phase, true);
+        QPainter painter(&image);
+        // Dim the player and add controls. A fixed playhead and changing
+        // time label are common sources of false matches.
+        const int y = 816 - position;
+        painter.setClipRect(0, 46, kFeedWidth, kFeedHeight - 46);
+        painter.fillRect(72, y, 528, 326, QColor(10, 20, 40, 149));
+        painter.fillRect(72, y + 280, 528, 46, QColor("#172231"));
+        painter.fillRect(80, y + 318, phase % 510, 3, QColor("#55baff"));
+        painter.setPen(Qt::white);
+        painter.drawText(96, y + 304, QStringLiteral("Playing  %1").arg(phase));
+        painter.end();
+        auto frame = QPixmap::fromImage(std::move(image));
+        frame.setDevicePixelRatio(ratio);
+        target.setPixmap(frame);
+        target.repaint();
+    };
+    render();
+    target.show();
+    QTimer player;
+    connect(&player, &QTimer::timeout, &target, render);
+    player.start(34);
+    settle(150);
+    const QRect region(nativeRect(&target).topLeft(), QSize(kFeedWidth, kFeedHeight));
+    if (!nativeRect(&target).contains(region))
+        QSKIP("The test player does not fit on this screen.");
+    ScrollCapture capture(screen, region, target.geometry());
+    int lost = 0;
+    connect(&capture.m_queue, &StitchQueue::updated, &capture, [&](const StitchQueue::Update &update) {
+        lost += update.outcome == ScrollStitcher::Outcome::Lost;
+    });
+    capture.start();
+    QTRY_COMPARE_WITH_TIMEOUT(capture.m_latest.height, kFeedHeight, 1300);
+    int top = position;
+    int bottom = position;
+    for (int y : {601, 603, 615, 659, 731, 797, 860, 950, 891, 817, 740, 673, 600, 539, 601, 681, 763, 851, 932, 988}) {
+        position = y;
+        top = qMin(y, top);
+        bottom = qMax(y, bottom);
+        render();
+        QTRY_VERIFY_WITH_TIMEOUT(capture.m_latest.position == position - top
+                                 && capture.m_latest.height == kFeedHeight + bottom - top, 1800);
+    }
+    player.stop();
+    capture.m_tickTimer.stop();
+    capture.flushFrames();
+    disconnect(&capture.m_queue, &StitchQueue::exported, &capture, nullptr);
+    QSignalSpy images(&capture.m_queue, &StitchQueue::exported);
+    capture.m_queue.drain();
+    QTRY_COMPARE_WITH_TIMEOUT(images.size(), 1, 2000);
+    const auto image = images.takeFirst().first().value<QImage>();
+    QCOMPARE(image.size(), QSize(kFeedWidth, kFeedHeight + bottom - top));
+    for (int y = 46; y < image.height(); ++y) {
+        const int gray = qGray(image.pixel(8, y));
+        QCOMPARE(gray > 100 && gray < 165, (top + y) % 136 == 135);
+    }
+    qInfo("Playing video, %d rendered frames, %d unmatched updates, %dx%d stitched pixels",
+          phase, lost, image.width(), image.height());
+    QVERIFY(!capture.m_lost);
+}
+
+// Try many phases of the repeating comment layout. Also swap the thread
+// while retaining the exact same header and controls to catch false joins.
+void ProbeUi::commentFeedSweep()
+{
+    using namespace CommentFeed;
+    int pairs = 0;
+    int bridges = 0;
+    int unrelated = 0;
+    for (bool dark : {false, true}) {
+        const auto page = commentPage(148, dark);
+        const auto other = commentPage(912, dark);
+        for (int y = 465; y <= 1135; y += 13) {
+            const auto first = videoFrame(page, y, y + 80, dark);
+            for (int step : {0, 1, 10, 32, 55, 81, 92, 105, 123, 145, -1, -10, -41, -74, -96, -116}) {
+                ScrollStitcher capture;
+                capture.push(first);
+                const auto next = videoFrame(page, y + step, y + 11, dark);
+                auto result = capture.push(next);
+                if (result == ScrollStitcher::Outcome::Lost) {
+                    ++bridges;
+                    result = capture.push(next, videoFrame(page, y + step / 2, y + 17, dark));
+                }
+                const auto context = QStringLiteral("start %1, step %2, dark %3").arg(y).arg(step).arg(dark);
+                QVERIFY2(result != ScrollStitcher::Outcome::Lost, qPrintable(context));
+                QCOMPARE(capture.position(), qMax(0, step));
+                QCOMPARE(capture.height(), kFeedHeight + qAbs(step));
+                ++pairs;
+                if (step == 0 || step == 1 || step == 55 || step == 92 || step == -116 || step == 145) {
+                    ScrollStitcher switched;
+                    switched.push(first);
+                    QCOMPARE(switched.push(videoFrame(other, y + step, y + 23, dark)), ScrollStitcher::Outcome::Lost);
+                    ++unrelated;
+                }
+            }
+        }
+    }
+    qInfo("Video sweep: %d placements, %d required a midpoint, %d unrelated views rejected",
+          pairs, bridges, unrelated);
+}
+
 // A capture left open without scrolling: the whole screen (the most expensive case)
 // and a browser-sized region
 // (the screen still changes: clocks, cursors, other programs).
@@ -317,25 +456,33 @@ void ProbeUi::scrollCaptureCost()
     const qreal ratio = screen->devicePixelRatio();
     const QRect logical(QPointF(native.topLeft() / ratio).toPoint(), QSizeF(native.size() / ratio).toSize());
     const double before = privateMb();
-    QLoggingCategory::setFilterRules(QStringLiteral("ohsnap.scroll.debug=true"));
     auto *capture = new ScrollCapture(screen, native, logical);
     capture->start();
     settle(1500);   // past the fast-polling hold
-    g_pushes.clear();
-    g_pushMs = 0;
+    LASTINPUTINFO input = {sizeof(LASTINPUTINFO), 0};
+    const bool haveInput = GetLastInputInfo(&input);
+    const DWORD inputAtStart = input.dwTime;
+    const int startHeight = capture->m_latest.height;
+    QMap<QString, int> counts;
+    qint64 pushMs = 0;
+    connect(&capture->m_queue, &StitchQueue::updated, capture, [&](const StitchQueue::Update &update) {
+        ++counts[QString::fromLatin1(ScrollStitcher::outcomeName(update.outcome))];
+        pushMs += update.elapsed;
+    });
     const double cpu0 = cpuMs();
     QElapsedTimer clock;
     clock.start();
     QTest::qWait(4000);
     const double cpu = (cpuMs() - cpu0) / clock.elapsed() * 100;
-    QLoggingCategory::setFilterRules(QString());
+    const bool newInput = !haveInput || !GetLastInputInfo(&input) || input.dwTime != inputAtStart;
     QStringList pushes;
-    for (auto it = g_pushes.cbegin(); it != g_pushes.cend(); ++it)
+    for (auto it = counts.cbegin(); it != counts.cend(); ++it)
         pushes.append(QStringLiteral("%1 %2").arg(it.value()).arg(it.key()));
-    qInfo("%s scrolling capture left open: %.1f%% of one core, private memory %+.1f MB; "
-          "in 4 s stitched %s, %lld ms stitching",
-          QTest::currentDataTag(), cpu, privateMb() - before, qPrintable(pushes.isEmpty() ? QStringLiteral("nothing") : pushes.join(", ")),
-          g_pushMs);
+    qInfo("%s open for 4 s: %.1f%% of one core, private %+.1f MiB, input %s, height %+d px, "
+          "%s, %lld ms stitching",
+          QTest::currentDataTag(), cpu, privateMb() - before, newInput ? "active/unknown" : "idle",
+          capture->m_latest.height - startHeight,
+          qPrintable(pushes.isEmpty() ? QStringLiteral("no changes") : pushes.join(", ")), pushMs);
     QToolButton *button = panelButton(QString::fromUtf8("取消"));
     QVERIFY(button);
     button->click();
@@ -416,25 +563,60 @@ void ProbeUi::fullScreenStepCosts()
     QCOMPARE(equal, 0);
 }
 
+// The document and all test frames are generated before timing the matcher.
+void ProbeUi::longDocumentCost()
+{
+    using Result = ScrollStitcher::Outcome;
+    constexpr int kWidth = 1280;
+    constexpr int kHeight = 720;
+    constexpr int kSteps = 40;
+    constexpr int kStride = 288;
+    QImage page(kWidth, kSteps * kStride + kHeight, QImage::Format_RGB32);
+    QRandomGenerator random(444);
+    for (int y = 0; y < page.height(); ++y) {
+        auto *row = reinterpret_cast<quint32 *>(page.scanLine(y));
+        for (int x = 0; x < page.width(); ++x)
+            row[x] = 0xff000000 | random.generate();
+    }
+    const auto frame = [&](int y) { return page.copy(0, y, kWidth, kHeight); };
+    const double before = privateMb();
+    ScrollStitcher document;
+    QCOMPARE(document.push(frame(0)), Result::Started);
+    QElapsedTimer clock;
+    qint64 ns = 0;
+    for (int step = 1; step <= kSteps; ++step) {
+        const QImage next = frame(step * kStride);
+        clock.start();
+        QCOMPARE(document.push(next), Result::GrewDown);
+        ns += clock.nsecsElapsed();
+    }
+    QCOMPARE(document.height(), page.height());
+    const double used = privateMb() - before;
+    const double append = double(ns) / (kSteps * 1e6);
+    ns = 0;
+    for (int i = 0; i < 4; ++i) {
+        QImage unrelated = frame(i * 51);
+        unrelated.invertPixels();
+        clock.start();
+        QCOMPARE(document.push(unrelated), Result::Lost);
+        ns += clock.nsecsElapsed();
+    }
+    const double miss = double(ns) / 4e6;
+    ns = 0;
+    for (int i : {3000, 8100, 4700, 8850}) {
+        const QImage next = frame(i);
+        clock.start();
+        QCOMPARE(document.push(next), Result::Inside);
+        ns += clock.nsecsElapsed();
+        QCOMPARE(document.position(), i);
+    }
+    qInfo("1280x720, %d rows: append %.1f ms, no overlap %.1f ms, reacquire %.1f ms, private %+.1f MiB",
+          page.height(), append, miss, double(ns) / 4e6, used);
+    QCOMPARE(document.image(), page);
+}
+
 int main(int argc, char *argv[])
 {
-    // The probe's pins refuse the focus on purpose; Qt warns at every activateWindow().
-    // The scrolling capture's debug lines are counted instead of printed.
-    static const QtMessageHandler defaultHandler = qInstallMessageHandler(nullptr);
-    qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &context, const QString &message) {
-        if (context.category && qstrcmp(context.category, "ohsnap.scroll") == 0) {
-            static const QRegularExpression push(QStringLiteral("^push: (\\S+) in (\\d+) ms"));
-            const QRegularExpressionMatch match = push.match(message);
-            if (match.hasMatch()) {
-                ++g_pushes[match.captured(1)];
-                g_pushMs += match.captured(2).toLongLong();
-            }
-            return;
-        }
-        if (!message.contains(QLatin1String("which has Qt::WindowDoesNotAcceptFocus set")))
-            defaultHandler(type, context, message);
-    });
-
     QApplication app(argc, argv);
     QApplication::setQuitOnLastWindowClosed(false);
     QPixmapCache::setCacheLimit(2 * 1024);  // as main.cpp does
